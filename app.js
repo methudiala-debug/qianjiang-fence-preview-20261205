@@ -15,6 +15,8 @@
   let activeIndex = 0;
   let lastTrigger = null;
   let previewRequest = 0;
+  let cancelPreviewLoad = null;
+  const previewCache = new Map();
   let currentPreviewSize = [1, 1];
   let detailRequested = false;
   let detailShown = false;
@@ -153,9 +155,89 @@
   const viewer = panZoom($('preview-viewport'), previewImage, () => ({ width: currentPreviewSize[0], height: currentPreviewSize[1] }), state => {
     $('preview-percent').value = `${Math.round(state.scale / state.fitScale * 100)}%`;
   });
+  function previewSource(path, retry = false) {
+    if (path.startsWith('data:')) return path;
+    const url = new URL(path, document.baseURI);
+    url.searchParams.set('v', '5');
+    if (retry) url.searchParams.set('retry', String(Date.now()));
+    return url.href;
+  }
+  function loadPreviewSource(source) {
+    const sharp = new Image();
+    sharp.decoding = 'async';
+    let cancel;
+    const promise = new Promise((resolve, reject) => {
+      let settled = false;
+      let timer;
+      const finish = error => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        sharp.onload = null;
+        sharp.onerror = null;
+        if (error) {
+          sharp.src = '';
+          reject(error);
+        } else resolve(sharp);
+      };
+      cancel = () => finish(new Error('Preview cancelled'));
+      sharp.onload = () => finish();
+      sharp.onerror = () => finish(new Error('Preview failed'));
+      timer = setTimeout(() => finish(new Error('Preview timed out')), 12000);
+      sharp.src = source;
+    });
+    return { promise, cancel };
+  }
+  async function loadClearPreview(item, request) {
+    const isCurrent = () => request === previewRequest && dialog.open;
+    const showClear = loaded => {
+      if (!isCurrent()) return;
+      previewImage.src = loaded.src;
+      $('preview-loading').hidden = true;
+      $('preview-error').hidden = true;
+      $('preview-quality').textContent = `清晰图已加载 · ${loaded.width} × ${loaded.height} px`;
+    };
+    if (previewCache.has(item.preview)) {
+      showClear(previewCache.get(item.preview));
+      return;
+    }
+    const sources = [previewSource(item.preview)];
+    if (item.previewFallback) sources.push(previewSource(item.previewFallback));
+    sources.push(previewSource(item.preview, true));
+    for (let attempt = 0; attempt < sources.length; attempt++) {
+      if (!isCurrent()) return;
+      $('preview-loading').textContent = attempt ? '正在重试清晰大图…' : '正在载入清晰大图…';
+      const loading = loadPreviewSource(sources[attempt]);
+      cancelPreviewLoad = loading.cancel;
+      try {
+        const sharp = await loading.promise;
+        if (!isCurrent()) return;
+        const loaded = { src: sharp.src, width: sharp.naturalWidth, height: sharp.naturalHeight };
+        previewCache.set(item.preview, loaded);
+        showClear(loaded);
+        return;
+      } catch (_) {
+        if (!isCurrent()) return;
+      } finally {
+        if (cancelPreviewLoad === loading.cancel) cancelPreviewLoad = null;
+      }
+    }
+    if (!isCurrent()) return;
+    $('preview-loading').hidden = true;
+    $('preview-error').hidden = false;
+    $('preview-quality').textContent = '当前为小图预览';
+  }
+  function beginPreviewLoad() {
+    const request = ++previewRequest;
+    if (cancelPreviewLoad) cancelPreviewLoad();
+    cancelPreviewLoad = null;
+    $('preview-error').hidden = true;
+    $('preview-loading').hidden = false;
+    $('preview-quality').textContent = '正在加载清晰图';
+    void loadClearPreview(previewItems[activeIndex], request);
+  }
   function openPreview(index) {
     if (!previewItems.length) return;
-    const request = ++previewRequest;
     activeIndex = (index + previewItems.length) % previewItems.length;
     const item = previewItems[activeIndex];
     currentPreviewSize = item.previewSize;
@@ -166,29 +248,15 @@
     $('preview-title').textContent = `${item.length} × 2.5 m`;
     $('preview-name').textContent = item.filename;
     $('preview-count').value = `${activeIndex + 1} / ${previewItems.length}`;
-    $('preview-error').hidden = true;
-    $('preview-loading').hidden = false;
     previewImage.alt = `${item.area} ${item.length} × 2.5米围挡完整预览`;
     previewImage.src = item.thumb;
     if (!dialog.open) dialog.showModal();
     viewer.fit();
-    const sharp = new Image();
-    sharp.decoding = 'async';
-    sharp.onload = async () => {
-      try { if (sharp.decode) await sharp.decode(); } catch (_) { /* The browser can still display a loaded image. */ }
-      if (request !== previewRequest || !dialog.open) return;
-      previewImage.src = sharp.src;
-      $('preview-loading').hidden = true;
-    };
-    sharp.onerror = () => {
-      if (request !== previewRequest || !dialog.open) return;
-      $('preview-loading').hidden = true;
-      $('preview-error').hidden = false;
-    };
-    sharp.src = item.preview;
+    beginPreviewLoad();
     $('preview-close').focus();
   }
   $('preview-close').addEventListener('click', () => dialog.close());
+  $('preview-retry').addEventListener('click', beginPreviewLoad);
   $('preview-prev').addEventListener('click', () => openPreview(activeIndex - 1));
   $('preview-next').addEventListener('click', () => openPreview(activeIndex + 1));
   $('preview-in').addEventListener('click', () => viewer.zoom(1.4));
@@ -206,7 +274,12 @@
     if (event.key === '-') { event.preventDefault(); viewer.zoom(1 / 1.4); }
     if (event.key === '0') viewer.fit();
   });
-  dialog.addEventListener('close', () => { ++previewRequest; if (lastTrigger) lastTrigger.focus({ preventScroll: true }); });
+  dialog.addEventListener('close', () => {
+    ++previewRequest;
+    if (cancelPreviewLoad) cancelPreviewLoad();
+    cancelPreviewLoad = null;
+    if (lastTrigger) lastTrigger.focus({ preventScroll: true });
+  });
   new ResizeObserver(() => { if (dialog.open) viewer.fit(); }).observe($('preview-viewport'));
   function loadFastPlan() {
     const requestedPlan = currentPlan;
